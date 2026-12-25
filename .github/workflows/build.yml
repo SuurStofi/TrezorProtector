@@ -1,0 +1,69 @@
+name: Build
+
+# Builds the release archives and keeps them as workflow artifacts.
+# It does not publish anything.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - trezor_protector/rust/Cargo.toml
+      - .github/workflows/build.yml
+
+permissions:
+  contents: read
+
+env:
+  # The branch itself, not GitHub's temporary merge commit.
+  SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config libusb-1.0-0-dev
+      - run: cargo build --release --locked
+        working-directory: trezor_protector/rust
+      - name: Package
+        run: |
+          set -euo pipefail
+          rust=trezor_protector/rust
+          version=$("$rust/target/release/tp" --version | cut -d' ' -f2)
+          mkdir -p dist TrezorProtector
+          install -m 755 "$rust"/target/release/{tp,tp-host,tp-gui} "$rust/install-linux.sh" TrezorProtector/
+          install -m 644 "$rust/assets/51-trezor.rules" TrezorProtector/
+          tar czf "dist/TrezorProtector-v$version-linux-x64.tar.gz" TrezorProtector
+          (cd trezor_protector/chrome-extension && zip -qr "$GITHUB_WORKSPACE/dist/TrezorProtector-extension-v$version.zip" .)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SOURCE }}
+          persist-credentials: false
+      - run: cargo build --release --locked
+        working-directory: trezor_protector/rust
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = 'trezor_protector/rust/target/release'
+          $version = (& "$release/tp.exe" --version).Split(' ')[1]
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive "$release/tp.exe", "$release/tp-host.exe", "$release/tp-gui.exe" "dist/TrezorProtector-v$version-windows-x64.zip"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
