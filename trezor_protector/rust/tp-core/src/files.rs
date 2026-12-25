@@ -20,6 +20,10 @@
 //!  * **Path-traversal-safe restore.** The embedded original filename is
 //!    reduced to its basename before use, so a malicious archive cannot
 //!    write outside the target directory.
+//!  * **All-or-nothing output.** Results go to a temp file that replaces the
+//!    target only once it is complete (when decrypting: after the last chunk
+//!    has been verified), so a failure can neither destroy an existing file
+//!    nor leave a partial one.
 //!
 //! Legacy TPENC1 files (whole-file blob, raw master key) can still be
 //! decrypted for migration.
@@ -83,6 +87,10 @@ fn safe_basename(name: &str) -> String {
 // Encrypt
 // ---------------------------------------------------------------------------
 
+/// Encrypt to disk. Returns the output path.
+///
+/// `dst` must not be `src` itself: a caller that shreds the original
+/// afterwards would destroy the only encrypted copy.
 pub fn encrypt_file(master: &SecretKey, src: &Path, dst: Option<&Path>) -> Result<PathBuf> {
     let dst: PathBuf = match dst {
         Some(p) => p.to_path_buf(),
@@ -95,6 +103,11 @@ pub fn encrypt_file(master: &SecretKey, src: &Path, dst: Option<&Path>) -> Resul
             src.with_file_name(name)
         }
     };
+    if dst.exists() && fs::canonicalize(src)? == fs::canonicalize(&dst)? {
+        return Err(Error::InvalidInput(
+            "the encrypted file cannot replace the file being encrypted; choose another name".into(),
+        ));
+    }
 
     let mut file_id = [0u8; 16];
     rand::rngs::OsRng.fill_bytes(&mut file_id);
@@ -108,7 +121,7 @@ pub fn encrypt_file(master: &SecretKey, src: &Path, dst: Option<&Path>) -> Resul
     let reader = fs::File::open(src)?;
     let total = reader.metadata()?.len();
     let mut reader = BufReader::new(reader);
-    let mut writer = BufWriter::new(fs::File::create(&dst)?);
+    let mut writer = PendingFile::create(&dst)?;
 
     writer.write_all(MAGIC_V2)?;
     writer.write_all(&file_id)?;
@@ -132,7 +145,7 @@ pub fn encrypt_file(master: &SecretKey, src: &Path, dst: Option<&Path>) -> Resul
             break;
         }
     }
-    writer.flush()?;
+    writer.commit()?;
     Ok(dst)
 }
 
@@ -176,11 +189,12 @@ pub fn decrypt_file(
             .join(&original_name),
     };
 
-    let mut writer = BufWriter::new(fs::File::create(&dst)?);
+    let mut out = PendingFile::create(&dst)?;
     stream_chunks(&key, &mut reader, |plain| {
-        writer.write_all(plain).map_err(Error::Io)
+        out.write_all(plain).map_err(Error::Io)
     })?;
-    writer.flush()?;
+    drop(reader); // Windows: `src` may be the file that is being replaced
+    out.commit()?;
     Ok((dst, original_name))
 }
 
@@ -287,7 +301,9 @@ fn decrypt_v1(
         Some(p) => p.to_path_buf(),
         None => src.parent().unwrap_or_else(|| Path::new(".")).join(&name),
     };
-    fs::write(&dst, &plain)?;
+    let mut out = PendingFile::create(&dst)?;
+    out.write_all(&plain)?;
+    out.commit()?;
     Ok((dst, name))
 }
 
@@ -446,6 +462,76 @@ pub fn shred(path: &Path, passes: u32) -> Result<()> {
 // IO helpers
 // ---------------------------------------------------------------------------
 
+/// Output file that shows up at its target path only once it is complete.
+///
+/// Data is written to a temp file in the same directory; [`commit`] moves it
+/// over the target. Dropping it without a commit removes the temp file and
+/// leaves whatever was at the target untouched.
+///
+/// [`commit`]: PendingFile::commit
+struct PendingFile {
+    /// `None` once the file has been closed by `commit`.
+    writer: Option<BufWriter<fs::File>>,
+    tmp: PathBuf,
+    target: PathBuf,
+    committed: bool,
+}
+
+impl PendingFile {
+    fn create(dst: &Path) -> Result<Self> {
+        let existing = if dst.exists() {
+            // A rename would silently replace a read-only file, so check that
+            // the target is writable. Opening it does not change it.
+            let file = fs::OpenOptions::new().write(true).open(dst)?;
+            Some(file.metadata()?.permissions())
+        } else {
+            None
+        };
+        // Follow symlinks: replace the file they point to, not the link.
+        let target = match existing {
+            Some(_) => fs::canonicalize(dst)?,
+            None => dst.to_path_buf(),
+        };
+
+        let tmp = target.with_file_name(format!(".tp-{}.part", crate::util::new_id()));
+        let file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let pending = Self {
+            writer: Some(BufWriter::new(file)),
+            tmp,
+            target,
+            committed: false,
+        };
+        // Before any plaintext is written: a private file stays private.
+        if let Some(permissions) = existing {
+            fs::set_permissions(&pending.tmp, permissions)?;
+        }
+        Ok(pending)
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.writer.as_mut().expect("not committed yet").write_all(data)
+    }
+
+    fn commit(mut self) -> Result<()> {
+        let writer = self.writer.take().expect("committed only once");
+        let file = writer.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        drop(file); // Windows cannot rename an open file
+        fs::rename(&self.tmp, &self.target)?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PendingFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.writer = None; // close first, Windows cannot delete open files
+            fs::remove_file(&self.tmp).ok();
+        }
+    }
+}
+
 fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
@@ -534,6 +620,164 @@ mod tests {
         let cut = dir.join("cut.tpenc");
         fs::write(&cut, &raw[..raw.len() - 100]).unwrap();
         assert!(read_encrypted(&master, &cut).is_err());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    /// Names of everything in `dir`, sorted (to prove no temp files remain).
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn failed_decrypt_keeps_existing_file() {
+        let dir = tmpdir();
+        let src = dir.join("doc.bin");
+        let data: Vec<u8> = (0..(CHUNK_SIZE + 5000)).map(|i| (i % 13) as u8).collect();
+        fs::write(&src, &data).unwrap();
+        let master = SecretKey::generate();
+        let enc = encrypt_file(&master, &src, None).unwrap();
+        let good = fs::read(&enc).unwrap();
+
+        // Damage in the first chunk, damage in the last one, a cut-off tail.
+        let mut first = good.clone();
+        first[1000] ^= 0xff;
+        let mut last = good.clone();
+        *last.last_mut().unwrap() ^= 0xff;
+        let cut = good[..good.len() - 100].to_vec();
+
+        for bad in [first, last, cut] {
+            fs::write(&enc, &bad).unwrap();
+            // The default target is the good original next to the .tpenc file.
+            assert!(decrypt_file(&master, &enc, None).is_err());
+            assert!(fs::read(&src).unwrap() == data, "original was changed");
+            assert_eq!(listing(&dir), ["doc.bin", "doc.bin.tpenc"]);
+        }
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn failed_decrypt_leaves_no_partial_output() {
+        let dir = tmpdir();
+        let src = dir.join("doc.bin");
+        fs::write(&src, vec![7u8; 2 * CHUNK_SIZE + 5000]).unwrap();
+        let master = SecretKey::generate();
+        let enc = encrypt_file(&master, &src, None).unwrap();
+        fs::remove_file(&src).unwrap();
+
+        // The first chunks are intact, so some plaintext does get decrypted.
+        let raw = fs::read(&enc).unwrap();
+        fs::write(&enc, &raw[..raw.len() - 100]).unwrap();
+        assert!(decrypt_file(&master, &enc, None).is_err());
+        assert_eq!(listing(&dir), ["doc.bin.tpenc"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn successful_decrypt_replaces_existing_file() {
+        let dir = tmpdir();
+        let src = dir.join("doc.txt");
+        fs::write(&src, b"encrypted version").unwrap();
+        let master = SecretKey::generate();
+        let enc = encrypt_file(&master, &src, None).unwrap();
+        fs::write(&src, b"something longer that was here before").unwrap();
+
+        let (out, _) = decrypt_file(&master, &enc, None).unwrap();
+        assert_eq!(out, src);
+        assert_eq!(fs::read(&src).unwrap(), b"encrypted version");
+        assert_eq!(listing(&dir), ["doc.txt", "doc.txt.tpenc"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decrypt_respects_permissions_and_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tmpdir();
+        let src = dir.join("doc.txt");
+        fs::write(&src, b"secret").unwrap();
+        let master = SecretKey::generate();
+        let enc = encrypt_file(&master, &src, None).unwrap();
+
+        // A private file stays private after it is replaced.
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o600)).unwrap();
+        decrypt_file(&master, &enc, None).unwrap();
+        assert_eq!(mode(&src), 0o600);
+
+        // Writing through a symlink updates its target and keeps the link.
+        let link = dir.join("link.txt");
+        symlink(&src, &link).unwrap();
+        fs::write(&src, b"old").unwrap();
+        decrypt_file(&master, &enc, Some(&link)).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&src).unwrap(), b"secret");
+
+        // A read-only file is refused, not replaced.
+        fs::write(&src, b"keep me").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(decrypt_file(&master, &enc, None).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"keep me");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn encrypt_onto_itself_is_refused() {
+        let dir = tmpdir();
+        let src = dir.join("doc.txt");
+        fs::write(&src, b"precious").unwrap();
+        fs::create_dir(dir.join("sub")).unwrap();
+        let master = SecretKey::generate();
+
+        // The same path, and the same file spelled differently.
+        for dst in [src.clone(), dir.join("sub").join("..").join("doc.txt")] {
+            assert!(encrypt_file(&master, &src, Some(&dst)).is_err());
+            assert_eq!(fs::read(&src).unwrap(), b"precious");
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&src, &link).unwrap();
+            assert!(encrypt_file(&master, &src, Some(&link)).is_err());
+            assert!(encrypt_file(&master, &link, Some(&src)).is_err());
+            assert_eq!(fs::read(&src).unwrap(), b"precious");
+        }
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn encrypt_replaces_an_older_encrypted_file() {
+        let dir = tmpdir();
+        let src = dir.join("doc.txt");
+        let master = SecretKey::generate();
+        fs::write(&src, b"first").unwrap();
+        encrypt_file(&master, &src, None).unwrap();
+        fs::write(&src, b"second").unwrap();
+        let enc = encrypt_file(&master, &src, None).unwrap();
+
+        assert_eq!(&read_encrypted(&master, &enc).unwrap().0[..], b"second");
+        assert_eq!(listing(&dir), ["doc.txt", "doc.txt.tpenc"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    // On Unix a directory can be opened but not read, which makes encryption
+    // fail after it has started.
+    #[cfg(unix)]
+    #[test]
+    fn failed_encrypt_keeps_existing_file() {
+        let dir = tmpdir();
+        let unreadable = dir.join("folder");
+        fs::create_dir(&unreadable).unwrap();
+        let dst = dir.join("backup.tpenc");
+        fs::write(&dst, b"older backup").unwrap();
+
+        assert!(encrypt_file(&SecretKey::generate(), &unreadable, Some(&dst)).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"older backup");
+        assert_eq!(listing(&dir), ["backup.tpenc", "folder"]);
         fs::remove_dir_all(dir).ok();
     }
 
