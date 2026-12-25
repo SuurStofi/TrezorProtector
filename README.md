@@ -34,7 +34,7 @@ Requires Rust 1.75+ ([rustup](https://rustup.rs)), no other toolchain.
 ```console
 cd trezor_protector/rust
 cargo build --release    # target/release: tp, tp-host, tp-gui
-cargo test               # 28 unit tests incl. RFC 6238 vectors
+cargo test               # 44 unit tests incl. RFC 6238 vectors
 ```
 
 Windows binaries ship with an embedded icon/version info; the CLI uses
